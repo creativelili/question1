@@ -186,10 +186,8 @@ function makeItem(q, randomize){
     item.ans.sort();
   }
   item.multi = item.ans.length > 1;
-  item.ansKeys = item.opts
-    .filter(function(o){ return item.ans.indexOf(o.k) >= 0 || item.ans.indexOf(o.v) >= 0; })
-    .map(function(o){ return o.k; })
-    .sort();
+  item.ansKeys = computeAnsKeys(item.opts, item.ans);
+  item.multi = item.ansKeys.length > 1;
   return item;
 }
 /* 题库中某题的稳定 id：题库键 + 题目下标 */
@@ -201,11 +199,31 @@ function findById(id){
   if(!list || !(idx >= 0 && idx < list.length)) return null;
   return {bank:bank, idx:idx, q:list[idx]};
 }
+/* 由 opts + ans 推算出"正确选项的字母集合"，所有判题逻辑只用它 */
+function computeAnsKeys(opts, ans){
+  var out = [];
+  for(var i=0;i<opts.length;i++){
+    var o = opts[i];
+    if(ans.indexOf(o.k) >= 0 || (o.v!=null && ans.indexOf(o.v) >= 0)) out.push(o.k);
+  }
+  out.sort();
+  return out;
+}
 /* 反序列化：用于从 localStorage 恢复（已存的选项顺序直接沿用） */
 function itemFromSaved(it){
+  var opts = [];
+  for(var i=0;i<it.opts.length;i++){
+    var o = it.opts[i];
+    // 兼容老版本存档：判断题的 options 曾被存成纯字符串
+    opts.push(typeof o === 'string' ? {k:LETTERS[i], v:o, tf:true} : {k:o.k, v:o.v, tf:o.tf});
+  }
+  var ans = it.ans.slice();
+  var keys = computeAnsKeys(opts, ans);
+  // 老存档里判断题存的是"正确/错误"文本，统一转成选项字母
+  if(!keys.length && it.t==='T') keys = computeAnsKeys(opts, [ans[0]]);
   return {
-    id:it.id, t:it.t, q:it.q, c:it.c||'', opts:it.opts.slice(),
-    ans:it.ans.slice(), multi:it.ans.length>1
+    id:it.id, t:it.t, q:it.q, c:it.c||'', opts:opts,
+    ans:keys, ansKeys:keys, multi:keys.length>1
   };
 }
 /* 把作答记录（{id, t, q, c, opts, ans, mine}）重新变成可作答的题目 */
@@ -215,8 +233,10 @@ function itemFromRecord(r){
   // 兼容旧数据：没有 id 时用记录里的快照
   if(r.t==='T'){
     var tp = (ui.randomize && Math.random()<0.5) ? ['错误','正确'] : ['正确','错误'];
-    return {id:r.id, t:'T', q:r.q, c:r.c||'', opts:tp.map(function(v,i){ return {k:LETTERS[i], v:v, tf:true}; }),
-      ans:[r.ans[0]], multi:false};
+    var topts = tp.map(function(v,i){ return {k:LETTERS[i], v:v, tf:true}; });
+    var tkeys = computeAnsKeys(topts, [r.ans[0]]);
+    return {id:r.id, t:'T', q:r.q, c:r.c||'', opts:topts,
+      ans:tkeys, ansKeys:tkeys, multi:false};
   }
   var src = [], srcAns = {}, i;
   for(i=0;i<r.opts.length;i++) src.push({k:r.opts[i].k, v:r.opts[i].v});
@@ -227,7 +247,8 @@ function itemFromRecord(r){
     opts.push({k:LETTERS[i], v:src[i].v});
     if(srcAns[src[i].k]) ans.push(LETTERS[i]);
   }
-  return {id:r.id, t:'M', q:r.q, c:r.c||'', opts:opts, ans:ans.sort(), multi:ans.length>1};
+  ans.sort();
+  return {id:r.id, t:'M', q:r.q, c:r.c||'', opts:opts, ans:ans, ansKeys:ans, multi:ans.length>1};
 }
 
 /* ---------- 错题本（跨轮累积，按题库分别保存） ---------- */
@@ -400,8 +421,9 @@ function renderHome(){
   h += '<button class="btn" data-act="start">开始答题</button>';
   h += '<button class="btn sec" data-act="openWb">错题本'+(wbN?'（'+wbN+'）':'（空）')+'</button>';
   var last = store.get('last', null);
-  if(last && last.key===ui.bank && last.idx>0 && last.idx<last.queue.length){
-    h += '<button class="btn sec" data-act="resume">继续上次进度（第 '+(last.idx+1)+'/'+last.queue.length+' 题）</button>';
+  // 只要存在未完成的进度就显示，不论当前选中的是哪个题库；点开时自动切到对应题库
+  if(last && last.queue && last.idx>0 && last.idx<last.queue.length && BANKS[last.key]){
+    h += '<button class="btn sec" data-act="resume">继续上次进度：'+esc(last.key)+'（第 '+(last.idx+1)+'/'+last.queue.length+' 题）</button>';
   }
   h += '<div class="mini">进度、错题与统计保存在本机浏览器，刷新不会丢</div>';
   h += '</div>';
@@ -446,11 +468,25 @@ function startQuiz(){
 }
 function resumeQuiz(){
   var last = store.get('last', null);
-  if(!last || last.key!==ui.bank){ startQuiz(); return; }
+  if(!last || !last.queue || !last.queue.length || !BANKS[last.key]){ startQuiz(); return; }
+  // 存档属于哪个题库就恢复到哪个题库，避免切换题库后按钮失效
+  ui.bank = last.key;
+  if(last.scope && (last.scope==='all' || last.scope.length===1 || last.scope==='W' || last.scope==='WY')) ui.scope = last.scope;
+  ui.mode = (ui.scope==='W' || ui.scope==='WY') ? 'wb' : 'normal';
   var items = [];
-  for(var i=0;i<last.queue.length;i++) items.push(itemFromSaved(last.queue[i]));
+  for(var i=0;i<last.queue.length;i++){
+    var it = last.queue[i];
+    // 优先用题库里的原始题重建，保证 ansKeys 等判题数据完整；题库找不到时才退回归档快照
+    var hit = it && it.id ? findById(it.id) : null;
+    if(hit){
+      items.push(makeItem(hit.q, ui.randomize));
+    }else if(it && it.opts && it.opts.length){
+      items.push(itemFromSaved(it));
+    }
+  }
+  if(!items.length){ startQuiz(); return; }
   S.queue = items;
-  S.idx = Math.min(last.idx, items.length-1);
+  S.idx = Math.max(0, Math.min(last.idx, items.length-1));
   S.right = last.right||0; S.wrong = last.wrong||0;
   S.wrongList = last.wrongList||[]; S.finished = false;
   S.picked = []; S.locked = false;
@@ -513,7 +549,13 @@ function togglePick(item, k){
 function judge(){
   if(S.locked) return;
   var item = S.queue[S.idx];
-  if(!S.picked.length) return;
+  if(!item || !S.picked.length) return;
+  // 兜底：任何路径构造出的题目都要能判题
+  if(!item.ansKeys || !item.ansKeys.length) item.ansKeys = computeAnsKeys(item.opts, item.ans || []);
+  // 再兜底：原始答案既不是字母也不是选项文本时，按字母解析
+  if(!item.ansKeys.length && item.ans && item.ans.length && /^[A-H]+$/.test(item.ans[0])){
+    item.ansKeys = item.ans[0].split('').sort();
+  }
   S.locked = true;
 
   var chosen = S.picked.slice();
